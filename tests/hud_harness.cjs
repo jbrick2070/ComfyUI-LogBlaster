@@ -159,6 +159,7 @@ async function makeHud(options = {}) {
     createGain() { return new AudioNodeStub(); }
     createOscillator() { return new AudioNodeStub(); }
     createBiquadFilter() { return new AudioNodeStub(); }
+    createMediaStreamSource() { const node = new AudioNodeStub(); node.kind = "stream-source"; return node; }
     resume() { this.state = "running"; return Promise.resolve(); }
     close() { this.state = "closed"; return Promise.resolve(); }
   }
@@ -175,7 +176,9 @@ async function makeHud(options = {}) {
     performance: { now: () => now }, console,
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)) },
     // options.xr stands in for navigator.xr; options.xrLayer adds an XRWebGLLayer.
-    navigator: { clipboard: { async writeText(text) { copied = text; } }, ...(options.xr ? { xr: options.xr } : {}) },
+    // options.media adds mediaDevices, permissions and userAgent (audio capture tests).
+    navigator: { clipboard: { async writeText(text) { copied = text; } }, ...(options.xr ? { xr: options.xr } : {}),
+      ...(options.media || {}) },
     ...(options.xrLayer ? { XRWebGLLayer: class {
       constructor(session, gl) { this.session = session; this.gl = gl; this.framebuffer = null; }
       getViewport() { return { x: 0, y: 0, width: 1600, height: 900 }; }
@@ -655,6 +658,100 @@ async function verifyVrFailedEntryRechecks() {
   await settle();
   assert.equal(hud.element("btnVR").textContent, "VR");
   assert.equal(hud.element("btnVR").hidden, true, "the failed entry asks again: no headset, no button");
+}
+
+// A fake capture surface: records every request and hands back one live track.
+function makeFakeMedia({ userAgent = "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36", label = "Microphone (Test Device)",
+  permission = "prompt", devices = [] } = {}) {
+  const calls = [];
+  const tracks = [];
+  const makeStream = () => {
+    const track = { label, readyState: "live", listeners: {},
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      stop() { this.readyState = "ended"; } };
+    tracks.push(track);
+    return { getAudioTracks: () => [track], getVideoTracks: () => [], getTracks: () => [track] };
+  };
+  const media = {
+    userAgent,
+    permissions: { async query() { return { state: permission }; } },
+    mediaDevices: {
+      async getUserMedia(constraints) { calls.push(["user", constraints]); return makeStream(); },
+      async getDisplayMedia(constraints) { calls.push(["display", constraints]); return makeStream(); },
+      async enumerateDevices() { calls.push(["enumerate"]); return devices; },
+    },
+  };
+  return { media, calls, tracks };
+}
+
+async function verifyAudioStartsOnClick() {
+  // Chrome/Edge: nothing at launch; a regular AUDIO click opens the share picker.
+  const chrome = makeFakeMedia();
+  const hud = await makeHud({ media: chrome.media });
+  await settle();
+  const button = hud.element("btnAudioIn");
+  assert.equal(button.textContent, "AUDIO: OFF", "audio starts off");
+  assert.equal(chrome.calls.filter(c => c[0] !== "enumerate").length, 0, "no capture before a click");
+  await button.emit("click", { shiftKey: false });
+  await settle();
+  assert.deepEqual(chrome.calls.filter(c => c[0] !== "enumerate").map(c => c[0]), ["display"], "SYS asks for the share picker");
+  assert.equal(button.textContent, "AUDIO: ON", "a live input lights the button");
+  await button.emit("click", { shiftKey: false });
+  await settle();
+  assert.equal(button.textContent, "AUDIO: OFF", "a second click stops it");
+  assert.equal(chrome.tracks[0].readyState, "ended", "stopping releases the track");
+
+  // Comfy Desktop (Electron): no share picker, so SYS uses the default recording device.
+  const desktop = makeFakeMedia({
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ComfyUI/0.9.1 Chrome/130.0.0.0 Electron/33.2.0 Safari/537.36",
+  });
+  const hud2 = await makeHud({ media: desktop.media });
+  await settle();
+  const button2 = hud2.element("btnAudioIn");
+  assert.equal(button2.textContent, "AUDIO: OFF", "audio starts off in Comfy Desktop too");
+  await button2.emit("click", { shiftKey: false });
+  await settle();
+  const captures = desktop.calls.filter(c => c[0] !== "enumerate");
+  assert.equal(captures.length, 1, "one capture request");
+  assert.equal(captures[0][0], "user", "Comfy Desktop opens a recording device, never the picker");
+  assert.equal(button2.textContent, "AUDIO: ON");
+  assert.equal(hud2.state.audioInMode, "SYS", "it is system audio by SRC, whatever the device is called");
+
+  // The browser ending the track (Stop sharing) turns the button off.
+  desktop.tracks[0].readyState = "ended";
+  desktop.tracks[0].listeners.ended();
+  await settle();
+  assert.equal(button2.textContent, "AUDIO: OFF", "an ended input shows OFF");
+
+  // A readable loopback device (recording already allowed) is system audio with no picker.
+  const looped = makeFakeMedia({
+    permission: "granted", label: "Stereo Mix (Test Audio)",
+    devices: [
+      { kind: "audioinput", deviceId: "default", label: "Default - Microphone (Test Device)" },
+      { kind: "audioinput", deviceId: "mix-1", label: "Stereo Mix (Test Audio)" },
+    ],
+  });
+  const hud3 = await makeHud({ media: looped.media });
+  await settle();
+  await hud3.element("btnAudioIn").emit("click", { shiftKey: false });
+  await settle();
+  const loopCaptures = looped.calls.filter(c => c[0] === "user" || c[0] === "display");
+  assert.equal(loopCaptures.length, 1, "one capture request");
+  assert.equal(loopCaptures[0][0], "user", "a loopback device opens without the share picker");
+  assert.equal(loopCaptures[0][1].audio.deviceId.exact, "mix-1", "it opens that loopback device");
+  assert.equal(hud3.element("btnAudioIn").textContent, "AUDIO: ON");
+  assert.equal(hud3.state.audioInMode, "SYS");
+
+  // Shift+click is the microphone, whatever SRC says, and is labeled MIC.
+  const mic = makeFakeMedia();
+  const hud4 = await makeHud({ media: mic.media });
+  await settle();
+  await hud4.element("btnAudioIn").emit("click", { shiftKey: true });
+  await settle();
+  const micCaptures = mic.calls.filter(c => c[0] === "user" || c[0] === "display");
+  assert.deepEqual(micCaptures.map(c => c[0]), ["user"], "Shift+click asks for a recording device");
+  assert.equal(hud4.state.audioInMode, "MIC");
+  assert.equal(hud4.element("btnAudioIn").textContent, "AUDIO: ON");
 }
 
 // Support answers can arrive out of order; only the latest ask counts.
@@ -1249,5 +1346,6 @@ async function verifyTerminalTiming() {
   await verifyVrDeviceChange();
   await verifyVrFailedEntryRechecks();
   await verifyVrSupportOrder();
+  await verifyAudioStartsOnClick();
   console.log("HUD_INTEGRATION_OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });

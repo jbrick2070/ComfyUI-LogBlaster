@@ -57,6 +57,17 @@ def test_no_utf8_bom_or_zero_byte_files() -> None:
     assert checked >= 8
 
 
+def test_no_stray_control_characters_in_shipped_text() -> None:
+    # A tool once turned the regex escape \b into a real backspace (U+0008),
+    # silently breaking the Comfy Desktop check. Tab, LF and CR are the only
+    # control characters these files may hold.
+    allowed = {0x09, 0x0A, 0x0D}
+    for rel in ("web_app/index.html", "js/log_blaster.js", "__init__.py", "nodes.py", "telemetry.py"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        stray = sorted({hex(ord(ch)) for ch in text if ord(ch) < 0x20 and ord(ch) not in allowed})
+        assert not stray, f"control characters {stray} in {rel}"
+
+
 def test_telemetry_snapshot_schema_and_no_paths() -> None:
     telemetry = _load_pkg_module("lb_telemetry_test", "telemetry.py")
     snap = telemetry.get_gpu_telemetry()
