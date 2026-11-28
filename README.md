@@ -62,7 +62,7 @@ Restart ComfyUI — no Python packages to install and **0 MB extra PyTorch VRAM*
 ## Zero-Echo Audio Reactivity (`M` / `A` / Drag & Drop)
 
 - **`SYNTH` (`M`)**: Built-in procedural Web Audio telemetry synthesizer — turns live log velocity, diffusion steps, node transitions, and errors into gentle sci-fi ticks, bass drones, and completion chords fed directly into the 512-point GPU FFT texture (`u_audioTex`).
-- **`AUDIO` (`A` / `Shift+Click`)**: Capture System/Tab loopback audio (`getDisplayMedia`, video track immediately stopped) or Microphone (`Shift+Click`), routed strictly to a silent terminal `AnalyserNode` (never echoed back to speakers!), or **drag-and-drop any `.mp3`/`.wav`/`.ogg`/`.flac` file** onto the window.
+- **`AUDIO` (`A`, `Shift+Click`/`Shift+A` for Mic) and `SRC`**: `AUDIO` starts or stops input from the source `SRC` picks: `SYS` captures System/Tab audio (`getDisplayMedia`, video track immediately stopped), `MIC` the microphone. If the default recording device is a loopback (Stereo Mix, BlackHole), `MIC` looks for a real microphone; with none it uses the loopback and labels it `SYS`. The button tooltip names the device in use. Audio is routed strictly to a silent terminal `AnalyserNode` (never echoed back to speakers!), or **drag-and-drop any `.mp3`/`.wav`/`.ogg`/`.flac` file** onto the window.
 
 - **SYS/MIC are silent taps; FILE/SYNTH are audible.** SYNTH quiets when the window is hidden and resumes when shown. FILE playback is left unchanged.
 

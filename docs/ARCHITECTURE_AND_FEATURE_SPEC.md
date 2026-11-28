@@ -62,7 +62,8 @@
 
 ## [S5] Zero-Echo Audio-Reactive Engine & Async Capture Generation Guard
 1. `AudioContext` is lazy on user gesture; `analyser` (`fftSize=512`) is never connected to `audioCtx.destination`; `externalSourceNode` (`SYS`/`MIC`) connects only to `analyser`; `synthMasterGain` and `fileMediaNode` connect to both `analyser` and `audioCtx.destination`.
-2. `audioCaptureGen` guards overlapping `getUserMedia`, `getDisplayMedia`, and `fileAudioEl.play()` promises and stops orphaned tracks immediately.
+2. `audioCaptureGen` guards overlapping `getUserMedia`, `getDisplayMedia`, and `fileAudioEl.play()` promises and stops orphaned tracks immediately. Clicking AUDIO while a capture prompt is open abandons that request instead of being ignored. A stream is adopted only after its source node is wired; an unadopted stream is stopped.
+4. `SRC` (persisted as `logblaster.audioSource`) picks what AUDIO captures: `SYS` (`getDisplayMedia`) or `MIC` (`getUserMedia`). When the default recording device's label matches `LOOPBACK_DEVICE_PATTERN`, MIC enumerates inputs and reopens the first non-loopback one; with none it keeps the loopback and the mode reads `SYS`. Capture errors are reported by `DOMException` name.
 3. Hidden pages fade SYNTH output to zero within 40ms, suppress synth ticks and clear stale drone automation. FILE audio keeps its own audible path. Revealing the page restores an enabled synth with a settled drone.
 
 ## [S6] Multi-Scale Hero Typography (`VIEW`), 4 Shaders (`1-4`), & Comfy Black & Yellow Palette (`TINT` / `Y`)

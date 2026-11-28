@@ -235,7 +235,8 @@
   </div>
   <div class="dock-group">
     <button class="hud-btn" id="btnSynth" title="Procedural Log-Reactive Telemetry Synth + Audio FFT (Hotkey: M)">SYNTH: OFF</button>
-    <button class="hud-btn" id="btnAudioIn" title="Click: Capture System/Tab Audio | Shift+Click: Mic Input | Drop audio file anywhere (Hotkey: A)">AUDIO: OFF</button>
+    <button class="hud-btn" id="btnAudioIn" title="Click: start or stop audio input from the SRC source | Shift+Click: Mic | Drop audio file anywhere (Hotkey: A)">AUDIO: OFF</button>
+    <button class="hud-btn" id="btnAudioSrc" title="Audio source for AUDIO: SYS (system/tab audio) or MIC (microphone). Switches live input over if AUDIO is on.">SRC: SYS</button>
   </div>
   <div class="dock-group">
     <button class="hud-btn" id="btnTint" title="Cycle Color Palette: AUTO, COMFY B&amp;Y (Black &amp; Yellow), AMBER P3, GREEN P31, ICE CYAN (Hotkey: T, or Y for Comfy Black &amp; Yellow)">TINT: AUTO</button>
@@ -275,13 +276,13 @@
     <dt>/ / Escape</dt><dd>Focus filter / clear filter while typing</dd>
     <dt>E / Space</dt><dd>Jump to errors / pause or resume scrolling</dd>
     <dt>− / +</dt><dd>Adjust text size; MORE also contains COPY</dd>
-    <dt>M / A</dt><dd>Toggle synth / capture system or tab audio</dd>
+    <dt>M / A</dt><dd>Toggle synth / start or stop audio input (SRC picks system audio or microphone)</dd>
     <dt>Shift+A</dt><dd>Capture microphone (also Shift+Click AUDIO)</dd>
     <dt>B / F</dt><dd>Test blast / fullscreen</dd>
     <dt>VR</dt><dd>With a tethered headset (Quest Link or Air Link), the VR button puts the log on a curved wall around you. Trigger: next shader. Grip: next view. Thumbstick left or right: narrower or wider wall; up or down: text size</dd>
     <dt>? / H / Escape</dt><dd>Open or close help / close this guide</dd>
   </dl>
-  <p><strong>Audio:</strong> SYS and MIC are silent analyser taps: zero echo. FILE (drop an audio file) and SYNTH play through your speakers. Click AUDIO again to stop its input.</p>
+  <p><strong>Audio:</strong> SYS and MIC are silent analyser taps: zero echo. FILE (drop an audio file) and SYNTH play through your speakers. AUDIO starts or stops input from the SRC source: SYS (system or tab audio) or MIC. If your default recording device is a loopback such as Stereo Mix, MIC looks for a real microphone instead; when there is none it uses the loopback and labels it SYS, because that is what it hears.</p>
   <p>Your system’s reduced-motion setting caps FX at 60% and disables moving distortions and animated scrolling. The FX slider can lower it further.</p>
 </dialog>
 
@@ -479,6 +480,9 @@
     // Audio-reactive state
     synthEnabled: false,
     audioInMode: "OFF", // OFF | SYS | MIC | FILE
+    audioSource: storageGet("logblaster.audioSource", "SYS") === "MIC" ? "MIC" : "SYS", // what AUDIO captures
+    audioDeviceLabel: "", // name of the capture device actually in use
+    audioStarting: false, // a capture prompt is open; a click abandons it
     audioActive: false,
     currentFileObjectUrl: null,
     audioBass: 0.0,
@@ -731,18 +735,117 @@
       state.currentFileObjectUrl = null;
     }
     state.audioInMode = "OFF";
+    state.audioDeviceLabel = "";
+    // Bumping audioCaptureGen above abandons any capture prompt still open.
+    state.audioStarting = false;
     state.audioActive = state.synthEnabled;
     state.textDirty = true;
   }
 
-  async function toggleExternalAudio(useMic = false) {
+  // Recording devices that carry the speaker output rather than a microphone
+  // (Windows Stereo Mix in several languages, plus common loopback drivers).
+  // getUserMedia opens the default recording device, so when one of these is
+  // the default, a plain mic request is really hearing system audio. Virtual
+  // routing cables (VB-Cable, Voicemeeter) are left out on purpose: they often
+  // carry a real microphone, and their name cannot say which.
+  const LOOPBACK_DEVICE_PATTERN = new RegExp(
+    [
+      "stereo ?mix", "what u hear", "wave out mix", "loopback", "monitor of",
+      "blackhole", "soundflower",
+      "mixage st[eé]r[eé]o", "mezcla est[eé]reo", "missaggio stereo",
+      "mixagem est[eé]reo", "miks stereo", "stereomix",
+      "стерео ?микшер", "ステレオ ?ミキサー", "立体声混音", "立體聲混音", "스테레오 ?믹스",
+    ].join("|"),
+    "i"
+  );
+
+  const CAPTURE_AUDIO_CONSTRAINTS = {
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+  };
+
+  function streamDeviceLabel(stream) {
+    const track = stream.getAudioTracks()[0];
+    return (track && track.label) || "";
+  }
+
+  // First audio input whose name does not look like a loopback. Device names
+  // are only readable once mic permission is granted, so call this after a
+  // getUserMedia success. Concrete devices win over the "default" and
+  // "communications" aliases Chromium adds.
+  async function findMicrophoneDevice() {
+    if (!navigator.mediaDevices.enumerateDevices) return null;
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const microphones = devices.filter(
+      (d) => d.kind === "audioinput" && d.label && !LOOPBACK_DEVICE_PATTERN.test(d.label)
+    );
+    const concrete = microphones.filter(
+      (d) => d.deviceId !== "default" && d.deviceId !== "communications"
+    );
+    return concrete[0] || microphones[0] || null;
+  }
+
+  function describeCaptureError(err, useMic) {
+    const name = (err && err.name) || "";
+    const lane = useMic ? "MIC" : "SYSTEM AUDIO";
+    if (name === "NotAllowedError" || name === "AbortError") {
+      return useMic
+        ? "MIC PERMISSION DENIED OR DISMISSED - allow the mic for this site, or set SRC: SYS"
+        : "SYSTEM AUDIO CANCELLED OR BLOCKED - set SRC: MIC, or open LogBlaster in its own browser window";
+    }
+    if (name === "NotFoundError" || name === "OverconstrainedError") {
+      return useMic ? "NO MICROPHONE FOUND" : "NOTHING AVAILABLE TO SHARE FOR SYSTEM AUDIO";
+    }
+    if (name === "NotReadableError") {
+      return `${lane} DEVICE IS BUSY OR UNREADABLE - another app may be holding it`;
+    }
+    if (name === "NotSupportedError" || name === "InvalidStateError" || name === "TypeError") {
+      return `${lane} CAPTURE NOT SUPPORTED IN THIS WINDOW - open LogBlaster in its own browser window`;
+    }
+    return `${lane} CAPTURE FAILED${name ? ` (${name})` : ""}`;
+  }
+
+  // AUDIO click / A key. Shift starts the mic regardless of SRC.
+  // While a capture prompt is open, a click abandons it rather than being
+  // ignored, so a prompt that never answers cannot lock the button.
+  function toggleExternalAudio(forceMic = false) {
+    if (state.audioStarting) {
+      disconnectExternalAudio();
+      syncControlsUI();
+      showToast("AUDIO REQUEST ABANDONED");
+      return;
+    }
     if (state.audioInMode !== "OFF") {
       disconnectExternalAudio();
       syncControlsUI();
-      showToast("EXTERNAL AUDIO INPUT DISCONNECTED");
+      showToast("AUDIO INPUT STOPPED");
       return;
     }
+    startExternalAudio(forceMic || state.audioSource === "MIC");
+  }
 
+  // SRC button: choose what AUDIO captures. A live capture switches over at
+  // once; FILE playback and OFF only remember the choice.
+  function toggleAudioSource() {
+    state.audioSource = state.audioSource === "MIC" ? "SYS" : "MIC";
+    storageSet("logblaster.audioSource", state.audioSource);
+    const captureIsLive = state.audioStarting || state.audioInMode === "SYS" || state.audioInMode === "MIC";
+    if (captureIsLive) {
+      disconnectExternalAudio();
+      syncControlsUI();
+      startExternalAudio(state.audioSource === "MIC");
+      return;
+    }
+    syncControlsUI();
+    showToast(`AUDIO SOURCE: ${state.audioSource === "MIC" ? "MICROPHONE" : "SYSTEM AUDIO"} - click AUDIO to start`);
+  }
+
+  async function startExternalAudio(useMic = false) {
+    if (!navigator.mediaDevices) {
+      showToast("AUDIO CAPTURE NEEDS HTTPS OR LOCALHOST - this page is not a secure context");
+      return;
+    }
     ensureAudioGraph();
     if (!audioCtx || !analyser) {
       showToast("WEB AUDIO UNAVAILABLE");
@@ -750,41 +853,62 @@
     }
 
     const myGen = ++audioCaptureGen;
+    const isStale = () => myGen !== audioCaptureGen || state.shuttingDown;
+    let stream = null;
+    let adopted = false;
+    let notice = "";
+    state.audioStarting = true;
+    syncControlsUI();
     try {
-      let stream = null;
-      let nextMode = "SYS";
+      if (!useMic && !navigator.mediaDevices.getDisplayMedia) {
+        notice = "SYSTEM AUDIO NOT SUPPORTED HERE, USING MIC - ";
+        useMic = true;
+      }
       if (useMic) {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-          video: false,
-        });
-        nextMode = "MIC";
+        stream = await navigator.mediaDevices.getUserMedia({ audio: CAPTURE_AUDIO_CONSTRAINTS, video: false });
+        if (isStale()) return;
+        if (LOOPBACK_DEVICE_PATTERN.test(streamDeviceLabel(stream))) {
+          // The default recording device is a loopback: reach for a real mic.
+          const microphone = await findMicrophoneDevice();
+          if (isStale()) return;
+          if (microphone) {
+            const micStream = await navigator.mediaDevices.getUserMedia({
+              audio: { ...CAPTURE_AUDIO_CONSTRAINTS, deviceId: { exact: microphone.deviceId } },
+              video: false,
+            });
+            stream.getTracks().forEach((tr) => tr.stop());
+            stream = micStream;
+            if (isStale()) return;
+          } else {
+            notice = "NO MICROPHONE FOUND, ";
+          }
+        }
       } else {
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-        });
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: CAPTURE_AUDIO_CONSTRAINTS });
         stream.getVideoTracks().forEach((vt) => vt.stop());
+        if (isStale()) return;
         if (stream.getAudioTracks().length === 0) {
-          stream.getTracks().forEach((tr) => tr.stop());
-          showToast("TIP: Tick 'Also share system audio' in picker (or Shift+Click for Mic)");
+          showToast(
+            "NO SYSTEM AUDIO SHARED - share a tab or screen with audio (Chrome/Edge: tick 'Share audio'), or set SRC: MIC"
+          );
           return;
         }
-        nextMode = "SYS";
       }
 
-      if (myGen !== audioCaptureGen || state.shuttingDown) {
-        stream.getTracks().forEach((tr) => tr.stop());
-        return;
-      }
-
-      state.audioInMode = nextMode;
-      externalStream = stream;
+      // Wire first, adopt after: a throw here must not leave the HUD claiming
+      // a live input (the finally block stops the un-adopted tracks).
       externalSourceNode = audioCtx.createMediaStreamSource(stream);
       // Terminal analyser ONLY -> zero echo / zero feedback!
       wireAudio(externalSourceNode, analyser);
-      stream.getAudioTracks()[0].addEventListener("ended", () => {
-        if (externalStream === stream) {
+      const label = streamDeviceLabel(stream);
+      const hearsSystemAudio = !useMic || LOOPBACK_DEVICE_PATTERN.test(label);
+      externalStream = stream;
+      adopted = true;
+      state.audioInMode = hearsSystemAudio ? "SYS" : "MIC";
+      state.audioDeviceLabel = label;
+      const liveStream = stream;
+      liveStream.getAudioTracks()[0].addEventListener("ended", () => {
+        if (externalStream === liveStream) {
           disconnectExternalAudio();
           syncControlsUI();
         }
@@ -792,12 +916,27 @@
 
       state.audioActive = true;
       state.textDirty = true;
-      syncControlsUI();
-      showToast(`AUDIO REACTIVE LIVE (${state.audioInMode} FFT)`);
-    } catch (_) {
-      if (myGen === audioCaptureGen) {
-        showToast("AUDIO CAPTURE CANCELLED (Shift+Click AUDIO for Mic, or use SYNTH)");
+      const deviceNote = label ? ` - ${label}` : "";
+      showToast(
+        useMic && hearsSystemAudio
+          ? `${notice}AUDIO LIVE: SYSTEM AUDIO via loopback device${deviceNote}`
+          : `${notice}AUDIO REACTIVE LIVE (${state.audioInMode} FFT)${deviceNote}`
+      );
+    } catch (err) {
+      if (!isStale()) showToast(describeCaptureError(err, useMic));
+    } finally {
+      if (stream && !adopted) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        // A source node made for a stream that was never adopted goes too.
+        if (externalSourceNode && !externalStream) {
+          try { externalSourceNode.disconnect(); } catch (_) {}
+          externalSourceNode = null;
+        }
       }
+      // Only the newest request owns the flag; an abandoned one was already
+      // cleared by disconnectExternalAudio().
+      if (myGen === audioCaptureGen) state.audioStarting = false;
+      syncControlsUI();
     }
   }
 
@@ -941,6 +1080,7 @@
   const btnView = document.getElementById("btnView");
   const btnSynth = document.getElementById("btnSynth");
   const btnAudioIn = document.getElementById("btnAudioIn");
+  const btnAudioSrc = document.getElementById("btnAudioSrc");
   const btnTint = document.getElementById("btnTint");
   const fxSlider = document.getElementById("fxSlider");
   const btnFps = document.getElementById("btnFps");
@@ -1051,8 +1191,12 @@
     btnSynth.textContent = state.synthEnabled ? "SYNTH: ON" : "SYNTH: OFF";
     btnSynth.classList.toggle("audio-active", state.synthEnabled);
 
-    btnAudioIn.textContent = `AUDIO: ${state.audioInMode}`;
+    btnAudioIn.textContent = state.audioStarting ? "AUDIO: ..." : `AUDIO: ${state.audioInMode}`;
+    btnAudioIn.title = (state.audioDeviceLabel ? `Device: ${state.audioDeviceLabel}\n` : "") +
+      (state.audioStarting ? "Waiting for the capture prompt - click to abandon it\n" : "") +
+      "Click: start or stop audio input from the SRC source | Shift+Click: Mic | Drop audio file anywhere (Hotkey: A)";
     btnAudioIn.classList.toggle("audio-active", state.audioInMode !== "OFF");
+    btnAudioSrc.textContent = `SRC: ${state.audioSource}`;
 
     btnTint.textContent = "TINT: " + TINT_NAMES[state.tintMode];
     btnTint.classList.toggle("is-active", state.tintMode === 1);
@@ -1127,6 +1271,8 @@
   btnAudioIn.addEventListener("click", (ev) => {
     toggleExternalAudio(Boolean(ev.shiftKey));
   });
+
+  btnAudioSrc.addEventListener("click", toggleAudioSource);
 
   function setTintMode(idx) {
     state.tintMode = ((idx % TINT_NAMES.length) + TINT_NAMES.length) % TINT_NAMES.length;
