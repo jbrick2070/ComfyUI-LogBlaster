@@ -770,20 +770,31 @@
     return (track && track.label) || "";
   }
 
-  // First audio input whose name does not look like a loopback. Device names
-  // are only readable once mic permission is granted, so call this after a
-  // getUserMedia success. Concrete devices win over the "default" and
-  // "communications" aliases Chromium adds.
+  const MICROPHONE_NAME_PATTERN = /microphone|\bmic\b|headset|headphone|array|webcam|camera/i;
+  const VIRTUAL_INPUT_PATTERN = /cable output|voicemeeter|vb-audio|virtual/i;
+
+  // Best audio input that does not look like a loopback. Device names are
+  // only readable once mic permission is granted, so call this after a
+  // getUserMedia success. Order of preference: the input Windows uses for
+  // calls (Chromium's "communications" alias), then inputs named like a
+  // microphone or headset, then other physical inputs, and virtual routing
+  // cables last, since they are often silent.
   async function findMicrophoneDevice() {
     if (!navigator.mediaDevices.enumerateDevices) return null;
     const devices = await navigator.mediaDevices.enumerateDevices();
-    const microphones = devices.filter(
+    const inputs = devices.filter(
       (d) => d.kind === "audioinput" && d.label && !LOOPBACK_DEVICE_PATTERN.test(d.label)
     );
-    const concrete = microphones.filter(
-      (d) => d.deviceId !== "default" && d.deviceId !== "communications"
+    const communications = inputs.find((d) => d.deviceId === "communications");
+    if (communications && !VIRTUAL_INPUT_PATTERN.test(communications.label)) return communications;
+    const concrete = inputs.filter((d) => d.deviceId !== "default" && d.deviceId !== "communications");
+    return (
+      concrete.find((d) => MICROPHONE_NAME_PATTERN.test(d.label) && !VIRTUAL_INPUT_PATTERN.test(d.label)) ||
+      concrete.find((d) => !VIRTUAL_INPUT_PATTERN.test(d.label)) ||
+      concrete[0] ||
+      inputs[0] ||
+      null
     );
-    return concrete[0] || microphones[0] || null;
   }
 
   function describeCaptureError(err, useMic) {
@@ -800,7 +811,10 @@
     if (name === "NotReadableError") {
       return `${lane} DEVICE IS BUSY OR UNREADABLE - another app may be holding it`;
     }
-    if (name === "NotSupportedError" || name === "InvalidStateError" || name === "TypeError") {
+    if (name === "InvalidStateError") {
+      return "A CAPTURE PROMPT IS STILL OPEN - answer or close it, then click AUDIO again";
+    }
+    if (name === "NotSupportedError" || name === "TypeError") {
       return `${lane} CAPTURE NOT SUPPORTED IN THIS WINDOW - open LogBlaster in its own browser window`;
     }
     return `${lane} CAPTURE FAILED${name ? ` (${name})` : ""}`;
@@ -869,19 +883,27 @@
         if (isStale()) return;
         if (LOOPBACK_DEVICE_PATTERN.test(streamDeviceLabel(stream))) {
           // The default recording device is a loopback: reach for a real mic.
-          const microphone = await findMicrophoneDevice();
-          if (isStale()) return;
-          if (microphone) {
-            const micStream = await navigator.mediaDevices.getUserMedia({
-              audio: { ...CAPTURE_AUDIO_CONSTRAINTS, deviceId: { exact: microphone.deviceId } },
-              video: false,
-            });
+          // If that fails, keep the loopback that is already open and say so.
+          let micStream = null;
+          let micError = "";
+          try {
+            const microphone = await findMicrophoneDevice();
+            if (microphone && !isStale()) {
+              micStream = await navigator.mediaDevices.getUserMedia({
+                audio: { ...CAPTURE_AUDIO_CONSTRAINTS, deviceId: { exact: microphone.deviceId } },
+                video: false,
+              });
+            }
+          } catch (err) {
+            micError = (err && err.name) || "error";
+          }
+          if (micStream) {
             stream.getTracks().forEach((tr) => tr.stop());
             stream = micStream;
-            if (isStale()) return;
           } else {
-            notice = "NO MICROPHONE FOUND, ";
+            notice += micError ? `MICROPHONE COULD NOT OPEN (${micError}), ` : "NO MICROPHONE FOUND, ";
           }
+          if (isStale()) return;
         }
       } else {
         stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: CAPTURE_AUDIO_CONSTRAINTS });
