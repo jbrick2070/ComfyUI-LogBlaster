@@ -282,7 +282,7 @@
     <dt>VR</dt><dd>With a tethered headset (Quest Link or Air Link), the VR button puts the log on a curved wall around you. Trigger: next shader. Grip: next view. Thumbstick left or right: narrower or wider wall; up or down: text size</dd>
     <dt>? / H / Escape</dt><dd>Open or close help / close this guide</dd>
   </dl>
-  <p><strong>Audio:</strong> SYS and MIC are silent analyser taps: zero echo. FILE (drop an audio file) and SYNTH play through your speakers. AUDIO starts or stops input from the SRC source: SYS (system or tab audio) or MIC. If your default recording device is a loopback such as Stereo Mix, MIC looks for a real microphone instead; when there is none it uses the loopback and labels it SYS, because that is what it hears.</p>
+  <p><strong>Audio:</strong> Audio is on by default and listens to system audio: if a loopback device such as Stereo Mix is available it opens at once, otherwise the first click on the log view opens the share picker (pick a screen and tick Share system audio). SYS and MIC are silent analyser taps: zero echo. FILE (drop an audio file) and SYNTH play through your speakers. AUDIO starts or stops input from the SRC source: SYS (system or tab audio) or MIC. If your default recording device is a loopback such as Stereo Mix, MIC looks for a real microphone instead; when there is none it uses the loopback and labels it SYS, because that is what it hears.</p>
   <p>Your system’s reduced-motion setting caps FX at 60% and disables moving distortions and animated scrolling. The FX slider can lower it further.</p>
 </dialog>
 
@@ -480,7 +480,8 @@
     // Audio-reactive state
     synthEnabled: false,
     audioInMode: "OFF", // OFF | SYS | MIC | FILE
-    audioSource: storageGet("logblaster.audioSource", "SYS") === "MIC" ? "MIC" : "SYS", // what AUDIO captures
+    audioSource: "SYS", // what AUDIO captures: every load starts on system audio; SRC switches for the session
+    audioLiveMode: "", // SYS or MIC, fixed when a capture is adopted
     audioDeviceLabel: "", // name of the capture device actually in use
     audioStarting: false, // a capture prompt is open; a click abandons it
     audioActive: false,
@@ -735,6 +736,7 @@
       state.currentFileObjectUrl = null;
     }
     state.audioInMode = "OFF";
+    state.audioLiveMode = "";
     state.audioDeviceLabel = "";
     // Bumping audioCaptureGen above abandons any capture prompt still open.
     state.audioStarting = false;
@@ -820,10 +822,89 @@
     return `${lane} CAPTURE FAILED${name ? ` (${name})` : ""}`;
   }
 
+  // ---- Audio on by default -------------------------------------------------
+  // The HUD opens listening to system audio. Browsers only allow a screen/tab
+  // share from a click or key press, so: (1) if mic permission is already
+  // granted and a loopback recording device (Stereo Mix) exists, open it at
+  // once with no prompt; (2) otherwise the first click or key press anywhere
+  // in the HUD starts capture from the SRC source.
+  let autoAudioArmed = false;
+  let audioUserTookOver = false; // AUDIO, the A hotkey or a dropped file: stop auto-starting
+  let audioResyncTimer = 0;
+  let autoLoopbackCancelled = false; // set by SRC so a pending loopback open is dropped
+
+  async function findLoopbackDevice() {
+    try {
+      if (navigator.permissions && navigator.permissions.query) {
+        // Some browsers do not know the "microphone" permission name and
+        // throw; fall through, since enumerateDevices hides labels anyway.
+        const status = await navigator.permissions.query({ name: "microphone" }).catch(() => null);
+        if (status && status.state !== "granted") return null; // labels are hidden without it
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return null;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      return devices.find((d) => d.kind === "audioinput" && d.label && LOOPBACK_DEVICE_PATTERN.test(d.label)
+        && d.deviceId !== "default" && d.deviceId !== "communications") || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function startAudioFromFirstGesture(ev) {
+    if (!autoAudioArmed || !ev) return;
+    // Controls keep their own job (AUDIO starts capture itself; SRC, VR,
+    // fullscreen and the rest must not open a share picker), and hotkeys keep
+    // theirs. Only a primary click on the log view starts audio. "click"
+    // grants user activation for mouse, touch and pen alike.
+    if (ev.button !== 0) return;
+    if (ev.target && ev.target.closest && ev.target.closest("button, input, select, textarea, a, summary, dialog, #controlDock, #helpDialog")) return;
+    disarmAutoAudio();
+    if (state.audioInMode !== "OFF" || state.audioStarting) return;
+    startExternalAudio(state.audioSource === "MIC").then(() => {
+      // Picker cancelled or blocked: the next log-view click offers it again.
+      if (!audioUserTookOver && !state.shuttingDown && state.audioInMode === "OFF" && !state.audioStarting) {
+        armAutoAudio();
+      }
+    });
+  }
+
+  function armAutoAudio() {
+    autoAudioArmed = true;
+    window.addEventListener("click", startAudioFromFirstGesture, true);
+  }
+
+  function disarmAutoAudio() {
+    autoAudioArmed = false;
+    window.removeEventListener("click", startAudioFromFirstGesture, true);
+  }
+
+  async function autoStartAudio() {
+    if (!navigator.mediaDevices || state.audioInMode !== "OFF" || state.audioStarting) return;
+    // Arm the first-click start before anything async, so a click made while
+    // devices are still being listed is not lost.
+    autoLoopbackCancelled = false;
+    armAutoAudio();
+    const loopback = await findLoopbackDevice();
+    // AUDIO, SRC, or a click that already started capture cancels this.
+    if (!loopback) {
+      // 2: the hint shows only when a click is really needed.
+      if (autoAudioArmed && state.audioInMode === "OFF" && !state.audioStarting) {
+        showToast("CLICK THE LOG VIEW (or AUDIO) TO START SYSTEM AUDIO - pick a screen and tick 'Share system audio'");
+      }
+      return;
+    }
+    if (!autoAudioArmed || autoLoopbackCancelled) return;
+    if (state.audioSource !== "SYS" || state.audioInMode !== "OFF" || state.audioStarting) return;
+    await startExternalAudio(true, loopback.deviceId);
+  }
+
+
   // AUDIO click / A key. Shift starts the mic regardless of SRC.
   // While a capture prompt is open, a click abandons it rather than being
   // ignored, so a prompt that never answers cannot lock the button.
   function toggleExternalAudio(forceMic = false) {
+    audioUserTookOver = true;
+    disarmAutoAudio();
     if (state.audioStarting) {
       disconnectExternalAudio();
       syncControlsUI();
@@ -843,7 +924,7 @@
   // once; FILE playback and OFF only remember the choice.
   function toggleAudioSource() {
     state.audioSource = state.audioSource === "MIC" ? "SYS" : "MIC";
-    storageSet("logblaster.audioSource", state.audioSource);
+    autoLoopbackCancelled = true;
     const captureIsLive = state.audioStarting || state.audioInMode === "SYS" || state.audioInMode === "MIC";
     if (captureIsLive) {
       disconnectExternalAudio();
@@ -852,10 +933,15 @@
       return;
     }
     syncControlsUI();
-    showToast(`AUDIO SOURCE: ${state.audioSource === "MIC" ? "MICROPHONE" : "SYSTEM AUDIO"} - click AUDIO to start`);
+    const sourceName = state.audioSource === "MIC" ? "MICROPHONE" : "SYSTEM AUDIO";
+    showToast(state.audioInMode === "FILE"
+      ? `AUDIO SOURCE: ${sourceName} - used when the file stops and AUDIO is clicked again`
+      : `AUDIO SOURCE: ${sourceName} - click AUDIO to start`);
   }
 
-  async function startExternalAudio(useMic = false) {
+  // loopbackDeviceId: open this loopback recording device (Stereo Mix and the
+  // like) as system audio, with no share prompt. Used by the auto-start.
+  async function startExternalAudio(useMic = false, loopbackDeviceId = "") {
     if (!navigator.mediaDevices) {
       showToast("AUDIO CAPTURE NEEDS HTTPS OR LOCALHOST - this page is not a secure context");
       return;
@@ -866,6 +952,8 @@
       return;
     }
 
+    // A start never stacks on a live input: release the old one first.
+    if (externalStream || externalSourceNode) disconnectExternalAudio();
     const myGen = ++audioCaptureGen;
     const isStale = () => myGen !== audioCaptureGen || state.shuttingDown;
     let stream = null;
@@ -874,11 +962,23 @@
     state.audioStarting = true;
     syncControlsUI();
     try {
-      if (!useMic && !navigator.mediaDevices.getDisplayMedia) {
+      if (!useMic && !loopbackDeviceId) {
+        const loopback = await findLoopbackDevice();
+        if (isStale()) return;
+        if (loopback) loopbackDeviceId = loopback.deviceId;
+      }
+      if (!useMic && !loopbackDeviceId && !navigator.mediaDevices.getDisplayMedia) {
         notice = "SYSTEM AUDIO NOT SUPPORTED HERE, USING MIC - ";
         useMic = true;
       }
-      if (useMic) {
+      if (loopbackDeviceId) {
+        useMic = true;
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { ...CAPTURE_AUDIO_CONSTRAINTS, deviceId: { exact: loopbackDeviceId } },
+          video: false,
+        });
+        if (isStale()) return;
+      } else if (useMic) {
         stream = await navigator.mediaDevices.getUserMedia({ audio: CAPTURE_AUDIO_CONSTRAINTS, video: false });
         if (isStale()) return;
         if (LOOPBACK_DEVICE_PATTERN.test(streamDeviceLabel(stream))) {
@@ -906,7 +1006,13 @@
           if (isStale()) return;
         }
       } else {
-        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: CAPTURE_AUDIO_CONSTRAINTS });
+        // systemAudio "include" offers the "Share system audio" box when a
+        // whole screen is picked (Chrome/Edge on Windows).
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: { ...CAPTURE_AUDIO_CONSTRAINTS, suppressLocalAudioPlayback: false },
+          systemAudio: "include",
+        });
         stream.getVideoTracks().forEach((vt) => vt.stop());
         if (isStale()) return;
         if (stream.getAudioTracks().length === 0) {
@@ -923,10 +1029,12 @@
       // Terminal analyser ONLY -> zero echo / zero feedback!
       wireAudio(externalSourceNode, analyser);
       const label = streamDeviceLabel(stream);
-      const hearsSystemAudio = !useMic || LOOPBACK_DEVICE_PATTERN.test(label);
+      const hearsSystemAudio = Boolean(loopbackDeviceId) || !useMic || LOOPBACK_DEVICE_PATTERN.test(label);
       externalStream = stream;
       adopted = true;
+      disarmAutoAudio();
       state.audioInMode = hearsSystemAudio ? "SYS" : "MIC";
+      state.audioLiveMode = state.audioInMode;
       state.audioDeviceLabel = label;
       const liveStream = stream;
       liveStream.getAudioTracks()[0].addEventListener("ended", () => {
@@ -945,7 +1053,7 @@
           : `${notice}AUDIO REACTIVE LIVE (${state.audioInMode} FFT)${deviceNote}`
       );
     } catch (err) {
-      if (!isStale()) showToast(describeCaptureError(err, useMic));
+      if (!isStale()) showToast(describeCaptureError(err, useMic && !loopbackDeviceId));
     } finally {
       if (stream && !adopted) {
         stream.getTracks().forEach((tr) => tr.stop());
@@ -974,6 +1082,8 @@
       showToast("DROP AN AUDIO FILE (.mp3, .wav, .ogg, .flac, .m4a)");
       return;
     }
+    audioUserTookOver = true;
+    disarmAutoAudio();
     ensureAudioGraph();
     disconnectExternalAudio();
     const myGen = ++audioCaptureGen;
@@ -1091,6 +1201,19 @@
   // =========================================================================
   const toastEl = document.getElementById("toastMsg");
   let toastTimer = null;
+  // Keeps state.audioInMode honest: a live capture stream always shows on the
+  // AUDIO button (SYS or MIC), and a stream the browser ended shows OFF.
+  function reconcileAudioState() {
+    const track = externalStream && externalStream.getAudioTracks()[0];
+    const live = Boolean(track && track.readyState === "live");
+    if (live && state.audioInMode === "OFF") {
+      state.audioInMode = state.audioLiveMode || "SYS";
+      state.audioActive = true;
+    } else if (!live && externalStream && (state.audioInMode === "SYS" || state.audioInMode === "MIC")) {
+      disconnectExternalAudio();
+    }
+  }
+
   function showToast(msg) {
     toastEl.textContent = msg;
     toastEl.classList.add("visible");
@@ -1213,6 +1336,7 @@
     btnSynth.textContent = state.synthEnabled ? "SYNTH: ON" : "SYNTH: OFF";
     btnSynth.classList.toggle("audio-active", state.synthEnabled);
 
+    reconcileAudioState();
     btnAudioIn.textContent = state.audioStarting ? "AUDIO: ..." : `AUDIO: ${state.audioInMode}`;
     btnAudioIn.title = (state.audioDeviceLabel ? `Device: ${state.audioDeviceLabel}\n` : "") +
       (state.audioStarting ? "Waiting for the capture prompt - click to abandon it\n" : "") +
@@ -2230,6 +2354,8 @@
     clearInterval(busPongTimer);
     clearInterval(telemetryTimer);
     clearInterval(rateTimer);
+    clearInterval(audioResyncTimer);
+    disarmAutoAudio();
     cancelTestBlast();
     disconnectExternalAudio();
     if (ws) {
@@ -4449,6 +4575,20 @@ void main() {
   if (storageGet("logblaster.helpSeen", "0") !== "1") setHelpOpen(true);
   connectComfySocket();
   scheduleNextFrame();
+  // Recheck once a second so the AUDIO button never disagrees with the input.
+  audioResyncTimer = setInterval(() => {
+    const before = `${state.audioInMode}|${state.audioStarting}`;
+    reconcileAudioState();
+    if (`${state.audioInMode}|${state.audioStarting}` !== before) syncControlsUI();
+  }, 1000);
+  // Resume Web Audio on the first gesture if the browser started it suspended.
+  const resumeSuspendedAudio = () => {
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  };
+  window.addEventListener("pointerdown", resumeSuspendedAudio, true);
+  window.addEventListener("click", resumeSuspendedAudio, true);
+  window.addEventListener("keydown", resumeSuspendedAudio, true);
+  void autoStartAudio();
 })();
 </script>
 </body>

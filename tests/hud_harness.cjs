@@ -19,6 +19,10 @@ class EventStub {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(fn);
   }
+  removeEventListener(type, fn) {
+    const list = this.listeners.get(type);
+    if (list) this.listeners.set(type, list.filter((f) => f !== fn));
+  }
   async emit(type, event = {}) {
     for (const fn of this.listeners.get(type) || []) await fn(event);
   }
